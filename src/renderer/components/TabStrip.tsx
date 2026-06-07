@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Plus, X } from '@phosphor-icons/react'
 import { useSessionStore } from '../stores/sessionStore'
@@ -43,6 +43,30 @@ export function TabStrip() {
   const createTab = useSessionStore((s) => s.createTab)
   const closeTab = useSessionStore((s) => s.closeTab)
   const colors = useColors()
+
+  // Manual drag — works on Windows where -webkit-app-region:drag is unreliable
+  // on transparent frameless windows.
+  const handleDragMouseDown = useCallback((e: React.MouseEvent) => {
+    if (e.button !== 0) return   // left button only
+    e.preventDefault()
+
+    const startScreenX = e.screenX
+    const startScreenY = e.screenY
+
+    window.clui.getWindowPosition().then(({ x: winX, y: winY }) => {
+      const onMove = (ev: MouseEvent) => {
+        const newX = winX + (ev.screenX - startScreenX)
+        const newY = winY + (ev.screenY - startScreenY)
+        window.clui.moveWindow(newX, newY)
+      }
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove)
+        window.removeEventListener('mouseup', onUp)
+      }
+      window.addEventListener('mousemove', onMove)
+      window.addEventListener('mouseup', onUp)
+    })
+  }, [])
 
   return (
     <div
@@ -111,8 +135,28 @@ export function TabStrip() {
         </div>
       </div>
 
+      {/* Drag handle — grab this strip to move the window */}
+      <div
+        data-clui-ui
+        onMouseDown={handleDragMouseDown}
+        className="flex-shrink-0 flex items-center justify-center"
+        style={{
+          width: 20,
+          alignSelf: 'stretch',
+          cursor: 'grab',
+          opacity: 0.3,
+          color: colors.textTertiary,
+          fontSize: 10,
+          letterSpacing: 1,
+          userSelect: 'none',
+        }}
+        title="Drag to move"
+      >
+        ⠿
+      </div>
+
       {/* Pinned action buttons — always visible on the right */}
-      <div className="flex items-center gap-0.5 flex-shrink-0 ml-1 pr-2">
+      <div className="flex items-center gap-0.5 flex-shrink-0 ml-1 pr-2" style={{ cursor: 'default' }}>
         <button
           onClick={() => createTab()}
           className="flex-shrink-0 w-6 h-6 flex items-center justify-center rounded-full transition-colors"

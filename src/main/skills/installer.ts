@@ -94,14 +94,15 @@ async function installGithubSkill(
     const pathDepth = path.split('/').length + 1 // +1 for the github top-level dir
     const tarballUrl = `https://api.github.com/repos/${repo}/tarball/${commitSha}`
 
-    // Use curl + tar — both always available on macOS
+    // curl and tar are available on macOS, Linux, and Windows 10+.
+    // shell:true is required on Windows so cmd.exe can interpret the pipe.
     const cmd = [
       `curl -sL "${tarballUrl}"`,
       '|',
       `tar -xz --strip-components=${pathDepth} -C "${tmpDir}" "*/${path}"`,
     ].join(' ')
 
-    execSync(cmd, { timeout: 60000, stdio: 'pipe' })
+    execSync(cmd, { timeout: 60000, stdio: 'pipe', shell: process.platform === 'win32' })
 
     // Validate extracted files
     onStatus({ name: entry.name, state: 'validating' })

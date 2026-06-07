@@ -42,6 +42,10 @@ export interface CluiAPI {
   isVisible(): Promise<boolean>
   /** OS-level click-through for transparent window regions */
   setIgnoreMouseEvents(ignore: boolean, options?: { forward?: boolean }): void
+  /** Move the window to an absolute screen position */
+  moveWindow(x: number, y: number): void
+  /** Get the current window position */
+  getWindowPosition(): Promise<{ x: number; y: number }>
 
   // ─── Event listeners (main → renderer) ───
   onEvent(callback: (tabId: string, event: NormalizedEvent) => void): () => void
@@ -99,6 +103,8 @@ const api: CluiAPI = {
   setIgnoreMouseEvents: (ignore, options) =>
     ipcRenderer.send(IPC.SET_IGNORE_MOUSE_EVENTS, ignore, options || {}),
   setWindowWidth: (width) => ipcRenderer.send(IPC.SET_WINDOW_WIDTH, width),
+  moveWindow: (x, y) => ipcRenderer.send(IPC.MOVE_WINDOW, x, y),
+  getWindowPosition: () => ipcRenderer.invoke(IPC.GET_WINDOW_POSITION),
 
   // ─── Event listeners ───
   onEvent: (callback) => {

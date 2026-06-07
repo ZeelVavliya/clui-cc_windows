@@ -2,6 +2,7 @@ import { spawn, execSync, ChildProcess } from 'child_process'
 import { EventEmitter } from 'events'
 import { homedir } from 'os'
 import { join } from 'path'
+import { existsSync } from 'fs'
 import { StreamParser } from '../stream-parser'
 import { normalize } from './event-normalizer'
 import { log as _log } from '../logger'
@@ -101,6 +102,26 @@ export class RunManager extends EventEmitter {
   }
 
   private _findClaudeBinary(): string {
+    if (process.platform === 'win32') {
+      const appData = process.env.APPDATA || ''
+      const userProfile = process.env.USERPROFILE || ''
+      const candidates = [
+        join(appData, 'npm', 'claude.cmd'),
+        join(userProfile, 'AppData', 'Roaming', 'npm', 'claude.cmd'),
+        join(userProfile, '.npm-global', 'bin', 'claude.cmd'),
+        'C:\\Program Files\\nodejs\\claude.cmd',
+      ]
+      for (const c of candidates) {
+        if (existsSync(c)) return c
+      }
+      try {
+        const found = execSync('where.exe claude', { encoding: 'utf-8', env: getCliEnv() }).trim()
+        const first = found.split('\n')[0].trim()
+        if (first) return first
+      } catch {}
+      return 'claude'
+    }
+
     const candidates = [
       '/usr/local/bin/claude',
       '/opt/homebrew/bin/claude',
@@ -127,11 +148,15 @@ export class RunManager extends EventEmitter {
 
   private _getEnv(): NodeJS.ProcessEnv {
     const env = getCliEnv()
-    const binDir = this.claudeBinary.substring(0, this.claudeBinary.lastIndexOf('/'))
-    if (env.PATH && !env.PATH.includes(binDir)) {
-      env.PATH = `${binDir}:${env.PATH}`
+    const pathSep = process.platform === 'win32' ? ';' : ':'
+    const lastSep = Math.max(
+      this.claudeBinary.lastIndexOf('/'),
+      this.claudeBinary.lastIndexOf('\\'),
+    )
+    const binDir = lastSep >= 0 ? this.claudeBinary.substring(0, lastSep) : ''
+    if (binDir && env.PATH && !env.PATH.includes(binDir)) {
+      env.PATH = `${binDir}${pathSep}${env.PATH}`
     }
-
     return env
   }
 
@@ -201,6 +226,9 @@ export class RunManager extends EventEmitter {
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd,
       env: this._getEnv(),
+      // On Windows, npm global binaries are .cmd files and require a shell to execute.
+      // shell:true lets cmd.exe find and run claude.cmd without EINVAL.
+      shell: process.platform === 'win32',
     })
 
     log(`Spawned PID: ${child.pid}`)
@@ -341,13 +369,12 @@ export class RunManager extends EventEmitter {
     log(`Cancelling run ${requestId}`)
     handle.process.kill('SIGINT')
 
-    // Fallback: SIGKILL if process hasn't exited after 5s.
-    // Only check exitCode — process.killed is set true by the SIGINT call above,
-    // so checking !killed would prevent the fallback from ever firing.
+    // Fallback: force-kill if process hasn't exited after 5s.
+    // Windows has no SIGKILL — SIGTERM triggers TerminateProcess there.
     setTimeout(() => {
       if (handle.process.exitCode === null) {
         log(`Force killing run ${requestId} (SIGINT did not terminate)`)
-        handle.process.kill('SIGKILL')
+        handle.process.kill(process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL')
       }
     }, 5000)
 

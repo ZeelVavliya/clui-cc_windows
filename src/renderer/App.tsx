@@ -61,9 +61,13 @@ export default function App() {
   useEffect(() => {
     if (!window.clui?.setIgnoreMouseEvents) return
     let lastIgnored: boolean | null = null
+    let rafId: number | null = null
+    let pendingX = 0
+    let pendingY = 0
 
-    const onMouseMove = (e: MouseEvent) => {
-      const el = document.elementFromPoint(e.clientX, e.clientY)
+    const evaluate = () => {
+      rafId = null
+      const el = document.elementFromPoint(pendingX, pendingY)
       const isUI = !!(el && el.closest('[data-clui-ui]'))
       const shouldIgnore = !isUI
       if (shouldIgnore !== lastIgnored) {
@@ -73,6 +77,14 @@ export default function App() {
         } else {
           window.clui.setIgnoreMouseEvents(false)
         }
+      }
+    }
+
+    const onMouseMove = (e: MouseEvent) => {
+      pendingX = e.clientX
+      pendingY = e.clientY
+      if (rafId === null) {
+        rafId = requestAnimationFrame(evaluate)
       }
     }
 

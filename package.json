@@ -2,6 +2,7 @@
   "name": "clui",
   "version": "0.1.0",
   "description": "Clui CC — Command Line User Interface for Claude Code",
+  "author": "Zeel Vavliya <zeelvavliya@gmail.com>",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -13,17 +14,19 @@
   "homepage": "https://github.com/lcoutodemos/clui-cc#readme",
   "main": "dist/main/index.js",
   "scripts": {
-    "dev": "electron-vite dev",
+    "dev": "node scripts/dev-launcher.js",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
     "dist": "electron-vite build --mode production && electron-builder --mac --dir",
+    "dist:win": "electron-vite build --mode production && electron-builder --win --dir",
+    "dist:linux": "electron-vite build --mode production && electron-builder --linux --dir",
     "doctor": "bash scripts/doctor.sh",
-    "postinstall": "electron-builder install-app-deps && bash scripts/patch-dev-icon.sh"
+    "doctor:win": "powershell -ExecutionPolicy Bypass -File scripts/doctor.ps1",
+    "postinstall": "node -e \"if(process.platform!=='win32')require('child_process').execSync('electron-builder install-app-deps',{stdio:'inherit'})else console.log('Skipping native rebuild on Windows');\""
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",
     "framer-motion": "^12.35.1",
-    "node-pty": "^1.1.0",
     "react-markdown": "^9.0.0",
     "remark-gfm": "^4.0.0",
     "zustand": "^5.0.0"
@@ -48,6 +51,35 @@
       "extendInfo": {
         "NSMicrophoneUsageDescription": "Clui CC uses your microphone to transcribe voice input locally with Whisper."
       }
+    },
+    "win": {
+      "icon": "resources/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "linux": {
+      "icon": "resources/icon.png",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Development"
     }
   },
   "devDependencies": {
@@ -56,7 +88,8 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.0",
     "autoprefixer": "^10.4.0",
-    "electron": "^35.7.5",
+    "cross-env": "^10.1.0",
+    "electron": "^34.5.8",
     "electron-builder": "^26.8.1",
     "electron-vite": "^3.0.0",
     "postcss": "^8.4.0",

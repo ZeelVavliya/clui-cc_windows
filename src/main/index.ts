@@ -22,6 +22,7 @@ let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let screenshotCounter = 0
 let toggleSequence = 0
+let windowHasBeenMoved = false   // true once the user drags the window away from its default position
 
 // Feature flag: enable PTY interactive permissions transport
 const INTERACTIVE_PTY = process.env.CLUI_INTERACTIVE_PERMISSIONS_PTY === '1'
@@ -117,7 +118,7 @@ function createWindow(): void {
     roundedCorners: true,
     backgroundColor: '#00000000',
     show: false,
-    icon: join(__dirname, '../../resources/icon.icns'),
+    icon: join(__dirname, process.platform === 'win32' ? '../../resources/icon.png' : '../../resources/icon.icns'),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -136,10 +137,13 @@ function createWindow(): void {
     // { forward: true } ensures mousemove events still reach the renderer
     // so it can toggle click-through off when cursor enters interactive UI.
     mainWindow?.setIgnoreMouseEvents(true, { forward: true })
-    if (process.env.ELECTRON_RENDERER_URL) {
+    if (process.env.ELECTRON_RENDERER_URL && DEBUG_MODE) {
       mainWindow?.webContents.openDevTools({ mode: 'detach' })
     }
   })
+
+  // Track user-initiated moves so showWindow() stops re-centering
+  mainWindow.on('moved', () => { windowHasBeenMoved = true })
 
   let forceQuit = false
   app.on('before-quit', () => { forceQuit = true })
@@ -161,17 +165,20 @@ function showWindow(source = 'unknown'): void {
   if (!mainWindow) return
   const toggleId = ++toggleSequence
 
-  // Position on the display where the cursor currently is (not always primary)
-  const cursor = screen.getCursorScreenPoint()
-  const display = screen.getDisplayNearestPoint(cursor)
-  const { width: sw, height: sh } = display.workAreaSize
-  const { x: dx, y: dy } = display.workArea
-  mainWindow.setBounds({
-    x: dx + Math.round((sw - BAR_WIDTH) / 2),
-    y: dy + sh - PILL_HEIGHT - PILL_BOTTOM_MARGIN,
-    width: BAR_WIDTH,
-    height: PILL_HEIGHT,
-  })
+  // Only re-center on the cursor's display when the user hasn't manually moved the window.
+  // Once moved, honour their chosen position so dragging is persistent across hide/show.
+  if (!windowHasBeenMoved) {
+    const cursor = screen.getCursorScreenPoint()
+    const display = screen.getDisplayNearestPoint(cursor)
+    const { width: sw, height: sh } = display.workAreaSize
+    const { x: dx, y: dy } = display.workArea
+    mainWindow.setBounds({
+      x: dx + Math.round((sw - BAR_WIDTH) / 2),
+      y: dy + sh - PILL_HEIGHT - PILL_BOTTOM_MARGIN,
+      width: BAR_WIDTH,
+      height: PILL_HEIGHT,
+    })
+  }
 
   // Always re-assert space membership — the flag can be lost after hide/show cycles
   // and must be set before show() so the window joins the active Space, not its
@@ -237,6 +244,20 @@ ipcMain.on(IPC.SET_IGNORE_MOUSE_EVENTS, (event, ignore: boolean, options?: { for
   if (win && !win.isDestroyed()) {
     win.setIgnoreMouseEvents(ignore, options || {})
   }
+})
+
+// Manual window drag — renderer sends screen coordinates, main repositions
+ipcMain.on(IPC.MOVE_WINDOW, (_event, x: number, y: number) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setPosition(Math.round(x), Math.round(y))
+    windowHasBeenMoved = true
+  }
+})
+
+ipcMain.handle(IPC.GET_WINDOW_POSITION, () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return { x: 0, y: 0 }
+  const [x, y] = mainWindow.getPosition()
+  return { x, y }
 })
 
 // ─── IPC Handlers (typed, strict) ───
@@ -351,8 +372,8 @@ ipcMain.handle(IPC.LIST_SESSIONS, async (_e, projectPath?: string) => {
   try {
     const cwd = projectPath || process.cwd()
     // Claude stores project sessions at ~/.claude/projects/<encoded-path>/
-    // Path encoding: replace all '/' with '-' (leading '/' becomes leading '-')
-    const encodedPath = cwd.replace(/\//g, '-')
+    // Path encoding: normalise separators to '/' first (Windows uses '\'), then replace '/' with '-'
+    const encodedPath = cwd.replace(/\\/g, '/').replace(/\//g, '-')
     const sessionsDir = join(homedir(), '.claude', 'projects', encodedPath)
     if (!existsSync(sessionsDir)) {
       log(`LIST_SESSIONS: directory not found: ${sessionsDir}`)
@@ -432,7 +453,7 @@ ipcMain.handle(IPC.LOAD_SESSION, async (_e, arg: { sessionId: string; projectPat
   log(`IPC LOAD_SESSION ${sessionId}${projectPath ? ` (path=${projectPath})` : ''}`)
   try {
     const cwd = projectPath || process.cwd()
-    const encodedPath = cwd.replace(/\//g, '-')
+    const encodedPath = cwd.replace(/\\/g, '/').replace(/\//g, '-')
     const filePath = join(homedir(), '.claude', 'projects', encodedPath, `${sessionId}.jsonl`)
     if (!existsSync(filePath)) return []
 
@@ -578,10 +599,23 @@ ipcMain.handle(IPC.TAKE_SCREENSHOT, async () => {
     const timestamp = Date.now()
     const screenshotPath = join(tmpdir(), `clui-screenshot-${timestamp}.png`)
 
-    execSync(`/usr/sbin/screencapture -i "${screenshotPath}"`, {
-      timeout: 30000,
-      stdio: 'ignore',
-    })
+    if (process.platform === 'win32') {
+      // Windows: use PowerShell to capture the full screen, then let user crop via Snipping Tool.
+      // For a simpler full-screen grab we use [System.Windows.Forms]:
+      const psScript = [
+        'Add-Type -AssemblyName System.Windows.Forms',
+        'Add-Type -AssemblyName System.Drawing',
+        '$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds',
+        '$bmp = New-Object System.Drawing.Bitmap($screen.Width, $screen.Height)',
+        '$gfx = [System.Drawing.Graphics]::FromImage($bmp)',
+        '$gfx.CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)',
+        `$bmp.Save('${screenshotPath.replace(/\\/g, '\\\\')}')`,
+        '$gfx.Dispose(); $bmp.Dispose()',
+      ].join('; ')
+      execSync(`powershell -NonInteractive -Command "${psScript}"`, { timeout: 15000, stdio: 'ignore' })
+    } else {
+      execSync(`/usr/sbin/screencapture -i "${screenshotPath}"`, { timeout: 30000, stdio: 'ignore' })
+    }
 
     if (!existsSync(screenshotPath)) {
       return null
@@ -656,51 +690,77 @@ ipcMain.handle(IPC.TRANSCRIBE_AUDIO, async (_event, audioBase64: string) => {
     const buf = Buffer.from(audioBase64, 'base64')
     writeFileSync(tmpWav, buf)
 
-    // Find whisper-cli (whisper-cpp homebrew) or whisper (python)
-    const candidates = [
-      '/opt/homebrew/bin/whisper-cli',
-      '/usr/local/bin/whisper-cli',
-      '/opt/homebrew/bin/whisper',
-      '/usr/local/bin/whisper',
-      join(homedir(), '.local/bin/whisper'),
-    ]
+    // Find whisper-cli (whisper-cpp) or whisper (python) — cross-platform
+    const winBase = process.env.LOCALAPPDATA || ''
+    const candidates = process.platform === 'win32'
+      ? [
+          join(winBase, 'Programs', 'whisper-cli', 'whisper-cli.exe'),
+          join(winBase, 'Programs', 'whisper', 'whisper.exe'),
+          join(homedir(), '.local', 'bin', 'whisper-cli.exe'),
+          join(homedir(), '.local', 'bin', 'whisper.exe'),
+        ]
+      : [
+          '/opt/homebrew/bin/whisper-cli',
+          '/usr/local/bin/whisper-cli',
+          '/opt/homebrew/bin/whisper',
+          '/usr/local/bin/whisper',
+          join(homedir(), '.local/bin/whisper'),
+        ]
 
     let whisperBin = ''
     for (const c of candidates) {
       if (existsSync(c)) { whisperBin = c; break }
     }
 
-    if (!whisperBin) {
+    if (!whisperBin && process.platform !== 'win32') {
       try {
         whisperBin = execSync('/bin/zsh -lc "whence -p whisper-cli"', { encoding: 'utf-8' }).trim()
       } catch {}
     }
-    if (!whisperBin) {
+    if (!whisperBin && process.platform !== 'win32') {
       try {
         whisperBin = execSync('/bin/zsh -lc "whence -p whisper"', { encoding: 'utf-8' }).trim()
       } catch {}
     }
+    if (!whisperBin && process.platform === 'win32') {
+      try {
+        const found = execSync('where.exe whisper-cli', { encoding: 'utf-8' }).trim().split('\n')[0].trim()
+        if (found) whisperBin = found
+      } catch {}
+    }
+    if (!whisperBin && process.platform === 'win32') {
+      try {
+        const found = execSync('where.exe whisper', { encoding: 'utf-8' }).trim().split('\n')[0].trim()
+        if (found) whisperBin = found
+      } catch {}
+    }
 
     if (!whisperBin) {
-      return {
-        error: 'Whisper not found. Install with: brew install whisper-cli',
-        transcript: null,
-      }
+      const installHint = process.platform === 'win32'
+        ? 'pip install openai-whisper'
+        : 'brew install whisper-cli'
+      return { error: `Whisper not found. Install with: ${installHint}`, transcript: null }
     }
 
     const isWhisperCpp = whisperBin.includes('whisper-cli')
 
     // Find model file — prefer multilingual (auto-detect language) over .en (English-only)
+    const localShare = process.platform === 'win32'
+      ? join(process.env.APPDATA || homedir(), 'whisper', 'models')
+      : join(homedir(), '.local/share/whisper')
     const modelCandidates = [
-      join(homedir(), '.local/share/whisper/ggml-base.bin'),
-      join(homedir(), '.local/share/whisper/ggml-tiny.bin'),
-      '/opt/homebrew/share/whisper-cpp/models/ggml-base.bin',
-      '/opt/homebrew/share/whisper-cpp/models/ggml-tiny.bin',
-      // Fall back to English-only models if multilingual not available
-      join(homedir(), '.local/share/whisper/ggml-base.en.bin'),
-      join(homedir(), '.local/share/whisper/ggml-tiny.en.bin'),
-      '/opt/homebrew/share/whisper-cpp/models/ggml-base.en.bin',
-      '/opt/homebrew/share/whisper-cpp/models/ggml-tiny.en.bin',
+      join(localShare, 'ggml-base.bin'),
+      join(localShare, 'ggml-tiny.bin'),
+      ...(process.platform !== 'win32' ? [
+        '/opt/homebrew/share/whisper-cpp/models/ggml-base.bin',
+        '/opt/homebrew/share/whisper-cpp/models/ggml-tiny.bin',
+      ] : []),
+      join(localShare, 'ggml-base.en.bin'),
+      join(localShare, 'ggml-tiny.en.bin'),
+      ...(process.platform !== 'win32' ? [
+        '/opt/homebrew/share/whisper-cpp/models/ggml-base.en.bin',
+        '/opt/homebrew/share/whisper-cpp/models/ggml-tiny.en.bin',
+      ] : []),
     ]
 
     let modelPath = ''
@@ -810,7 +870,30 @@ ipcMain.handle(IPC.OPEN_IN_TERMINAL, (_event, arg: string | null | { sessionId?:
     projectPath = arg.projectPath && arg.projectPath !== '~' ? arg.projectPath : process.cwd()
   }
 
-  // Escape for AppleScript: double quotes → backslash-escaped, backslashes doubled
+  if (process.platform === 'win32') {
+    // Windows: try Windows Terminal (wt.exe), fall back to cmd.exe
+    const resumeArgs = sessionId ? ` --resume ${sessionId}` : ''
+    const innerCmd = `cd /d "${projectPath}" && ${claudeBin}${resumeArgs}`
+    try {
+      execFile('wt.exe', ['-d', projectPath, 'cmd.exe', '/k', `${claudeBin}${resumeArgs}`], (err: Error | null) => {
+        if (err) {
+          // Fall back to plain cmd window
+          execFile('cmd.exe', ['/c', 'start', 'cmd.exe', '/k', innerCmd], (e2: Error | null) => {
+            if (e2) log(`Failed to open terminal: ${e2.message}`)
+            else log(`Opened cmd.exe with: ${innerCmd}`)
+          })
+        } else {
+          log(`Opened Windows Terminal with: ${innerCmd}`)
+        }
+      })
+      return true
+    } catch (err: unknown) {
+      log(`Failed to open terminal: ${err}`)
+      return false
+    }
+  }
+
+  // macOS: open Terminal.app via AppleScript
   const projectDir = projectPath.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
   let cmd: string
   if (sessionId) {
@@ -940,17 +1023,20 @@ app.whenReady().then(async () => {
   }
 
 
-  // Primary: Option+Space (2 keys, doesn't conflict with shell)
-  // Fallback: Cmd+Shift+K kept as secondary shortcut
-  const registered = globalShortcut.register('Alt+Space', () => toggleWindow('shortcut Alt+Space'))
+  // Primary shortcut: Alt+Space on macOS, Alt+Shift+C on Windows/Linux (avoids IME conflicts)
+  // Fallback: Cmd/Ctrl+Shift+K always registered as secondary
+  const primaryShortcut = process.platform === 'win32' ? 'Alt+Shift+C' : 'Alt+Space'
+  const registered = globalShortcut.register(primaryShortcut, () => toggleWindow(`shortcut ${primaryShortcut}`))
   if (!registered) {
-    log('Alt+Space shortcut registration failed — macOS input sources may claim it')
+    log(`${primaryShortcut} shortcut registration failed`)
   }
   globalShortcut.register('CommandOrControl+Shift+K', () => toggleWindow('shortcut Cmd/Ctrl+Shift+K'))
 
-  const trayIconPath = join(__dirname, '../../resources/trayTemplate.png')
+  const trayIconPath = process.platform === 'win32'
+    ? join(__dirname, '../../resources/icon.png')
+    : join(__dirname, '../../resources/trayTemplate.png')
   const trayIcon = nativeImage.createFromPath(trayIconPath)
-  trayIcon.setTemplateImage(true)
+  if (process.platform === 'darwin') trayIcon.setTemplateImage(true)
   tray = new Tray(trayIcon)
   tray.setToolTip('Clui CC — Claude Code UI')
   tray.on('click', () => toggleWindow('tray click'))
